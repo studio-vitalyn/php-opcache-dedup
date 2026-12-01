@@ -15,9 +15,9 @@ require __DIR__ . '/dedup.inc';
 $template = <<<'PHP'
 <?php
 $file = __FILE__; /* keeps the main script out of the comparison */
-return static function () {
+return new class { public function __invoke() {
     return [STR, INT, FLOAT, ARR];
-};
+} };
 PHP;
 $variants = [
     'a' => ['"abc"', '1', '0.0', "['x' => 1, 'y' => [2]]"],

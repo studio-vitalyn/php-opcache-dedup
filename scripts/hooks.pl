@@ -86,6 +86,26 @@ edit("$oc/zend_persist.c",
 	qr/^(\t\tefree\(op_array->opcodes\);\n\t\top_array->opcodes = new_opcodes;\n)/m,
 		sub { "$1\n\t\tzend_accel_dedup_register_op_array(op_array);\n" });
 
+# PFA (8.6+): the call-site cache recognizes the called function by its
+# opcodes, which identical functions share. Use the function itself except
+# for closures, as the PFA key of zend_accel_pfa_key() does.
+if (-f "$root/Zend/zend_partial.c") {
+	edit("$root/Zend/zend_partial.c",
+		qr/^\tif \(EXPECTED\(function->type == ZEND_INTERNAL_FUNCTION\n\t+\? cache_slot\[0\] == function\n\t+: cache_slot\[0\] == function->op_array\.opcodes\)\) \{\n/m,
+			sub { "\tif (EXPECTED(cache_slot[0] == zp_cache_key(function))) {\n" },
+		qr/^(\t\tcache_slot\[0\] = )function->type == ZEND_INTERNAL_FUNCTION\n\t\t\t\? \(void\*\)function\n\t\t\t: \(void\*\)function->op_array\.opcodes;\n/m,
+			sub { "$1(void *) zp_cache_key(function);\n" },
+		qr/^(\/\* Get the op_array of a PFA from caches or compile it \*\/\n)/m,
+			sub { "/* Identifies the called function in the call-site cache. A closure's\n"
+				. " * zend_function lives in the Closure object, which may be freed: use its\n"
+				. " * opcodes, which zend_accel_compile_pfa() keeps alive. Other functions are\n"
+				. " * identified by themselves, as distinct functions may share their opcodes\n"
+				. " * (opcache.enable_dedup). */\n"
+				. "static zend_always_inline const void *zp_cache_key(const zend_function *function)\n{\n"
+				. "\tif (function->type == ZEND_USER_FUNCTION && (function->common.fn_flags & ZEND_ACC_CLOSURE)) {\n"
+				. "\t\treturn function->op_array.opcodes;\n\t}\n\treturn function;\n}\n\n$1" });
+}
+
 # Documented defaults
 for my $ini ("$root/php.ini-development", "$root/php.ini-production") {
 	edit($ini, qr/^(;opcache\.enable_cli=0\n)/m, sub {

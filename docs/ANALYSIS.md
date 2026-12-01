@@ -40,7 +40,7 @@ end-of-life, were dropped on 2026-10-20.
 | UID/permission check before loading a block "by its hash" | Such loading does not exist: the pool is never addressed from outside. | Scripts are always looked up by path, with the native checks (`validate_permission`, `validate_root`). The pool is only used at persistence time. |
 | "Strict atomic locks" | Unnecessary. | Lookup and insertion happen during persistence, which is already serialized by OPcache's SHM write lock. Readers only follow pointers, without any additional lock. |
 | Kill switch `opcache.enable_dedup` | — | Kept (`PHP_INI_SYSTEM`, default 0). When it is 0, no table is allocated and behaviour is strictly native. It cannot vary per pool, since the SHM is shared by the master. |
-| `make test TESTS=ext/opcache/tests/dedup/` | — | Kept. There are 15 phpt, plus the full Zend and opcache suites re-run with and without dedup (`make test-full`). |
+| `make test TESTS=ext/opcache/tests/dedup/` | — | Kept. There are 18 phpt, plus the full Zend and opcache suites re-run with and without dedup (`make test-full`). |
 
 ## 3. How it works
 

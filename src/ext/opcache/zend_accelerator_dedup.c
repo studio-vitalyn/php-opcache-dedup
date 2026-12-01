@@ -68,6 +68,7 @@
 #include "zend_shared_alloc.h"
 #include "zend_smart_str.h"
 #include "zend_vm.h"
+#include "SAPI.h"
 
 #ifdef HAVE_JIT
 # include "jit/zend_jit.h"
@@ -249,6 +250,14 @@ static bool zend_accel_dedup_normalize(smart_str *buf, const zend_op *opcodes, u
 		uint32_t flags = zend_get_opcode_flags(opline->opcode);
 		zend_accel_dedup_op op;
 
+#ifdef ZEND_CALLABLE_CONVERT_PARTIAL
+		if (opline->opcode == ZEND_CALLABLE_CONVERT_PARTIAL) {
+			/* The PFA cache is keyed by the address of this opline: a
+			 * shared block would make tenants share their PFAs. */
+			return false;
+		}
+#endif
+
 		memset(&op, 0, sizeof(op));
 		op.handler = opline->handler;
 		op.op1 = zend_accel_dedup_operand(opline, opline->op1, opline->op1_type, ZEND_VM_OP1_FLAGS(flags), literals);
@@ -321,9 +330,21 @@ static zend_accel_dedup_entry *zend_accel_dedup_find(const smart_str *buf, zend_
 	return NULL;
 }
 
+/* The engine uses op_array->opcodes as the identity of a function in a few
+ * places, which must keep seeing distinct pointers for distinct functions:
+ * - zend_add_trait_method() takes two trait methods with the same opcodes for
+ *   the same method, which would hide the collision between two traits that
+ *   declare an identical method;
+ * - closures: ReflectionMethod::invoke() on Closure::__invoke and the PFA
+ *   cache key of a closure compare their opcodes.
+ * Neither is shared. Op_arrays that create a PFA are left out by
+ * zend_accel_dedup_normalize(). */
 static zend_always_inline bool zend_accel_dedup_eligible(const zend_op_array *op_array)
 {
-	return op_array->last > 0 && !zend_accel_in_shm(op_array->opcodes);
+	return op_array->last > 0
+		&& !(op_array->fn_flags & ZEND_ACC_CLOSURE)
+		&& !(op_array->scope && (op_array->scope->ce_flags & ZEND_ACC_TRAIT))
+		&& !zend_accel_in_shm(op_array->opcodes);
 }
 
 static zend_always_inline size_t zend_accel_dedup_block_size(const zend_op_array *op_array)
@@ -363,6 +384,11 @@ void zend_accel_dedup_init_shm(void)
 	zend_accel_dedup_table *table;
 	zend_ulong num_slots;
 
+	if (strcmp(sapi_module.name, "phpdbg") == 0) {
+		/* Opline breakpoints are keyed by opline address */
+		zend_accel_error(ACCEL_LOG_WARNING, "opcache.enable_dedup is ignored under phpdbg");
+		return;
+	}
 	if (ZCG(accel_directives).file_cache) {
 		/* The file cache serializes scripts relative to their own memory
 		 * block and cannot represent pointers into other scripts. */

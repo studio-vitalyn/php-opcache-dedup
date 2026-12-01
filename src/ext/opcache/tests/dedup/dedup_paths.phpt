@@ -17,7 +17,7 @@ $paths = dedup_make_sites('dedup_paths', <<<'PHP'
 return [
     'file' => __FILE__,
     'dir' => __DIR__,
-    'classify' => static function (int|string $value): string {
+    'classify' => new class { public function __invoke(int|string $value): string {
         $kind = match (true) {
             is_int($value) && $value < 0 => 'negative',
             is_int($value) => 'positive',
@@ -29,13 +29,13 @@ return [
             case 'gamma': return "$kind:third";
         }
         return "$kind:other";
-    },
-    'thrower' => static function (): void {
+    } },
+    'thrower' => new class { public function __invoke(): void {
         throw new RuntimeException('boom');
-    },
-    'where' => static function (): string {
+    } },
+    'where' => new class { public function __invoke(): string {
         return __FILE__;
-    },
+    } },
 ];
 PHP);
 
@@ -56,7 +56,7 @@ foreach (['a' => $a, 'b' => $b] as $site => $lib) {
         var_dump($e->getFile() === $paths[$site], $e->getLine());
         var_dump($e->getTrace()[0]['file'] === __FILE__);
     }
-    var_dump((new ReflectionFunction($lib['thrower']))->getFileName() === $paths[$site]);
+    var_dump((new ReflectionMethod($lib['thrower'], '__invoke'))->getFileName() === $paths[$site]);
 }
 
 /* "classify" and "thrower" are shared, "where" and the main script are not */

@@ -132,7 +132,7 @@ Yoast), a single FPM master, 1,000,000 requests in total.
 | CPU per request, throughput, latency | baseline | identical, within ±1 % at steady state |
 | Errors, crashes | 0 | 0 |
 
-- **Tests**: 15/15 phpt on 8.2 → master; 6,437 PHP tests with no regression
+- **Tests**: 18/18 phpt on 8.6 and master, 16/16 on 8.2 → 8.5 (2 tests need PHP 8.6); 6,437 PHP tests with no regression
   (8.4); Valgrind clean.
 - **Details**: [docs/RESULTS.md](docs/RESULTS.md).
 - **Replaying the load test**: `make shell`, then

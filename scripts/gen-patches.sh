@@ -16,6 +16,9 @@ grep -v '^#' "$repo/scripts/versions" | while read -r series ref; do
 	git -C "$tree" clean -qfdx ext/opcache
 	base=$(git -C "$tree" rev-parse HEAD)
 
+	# Reviewed uses of opcodes as a function identity only (pristine tree)
+	"$repo/scripts/check-identity.sh" "$tree" || { echo "$ref: see scripts/identity-allowlist.txt" >&2; exit 1; }
+
 	perl "$repo/scripts/hooks.pl" "$tree"
 	cp -R "$repo/src/ext/opcache/." "$tree/ext/opcache/"
 

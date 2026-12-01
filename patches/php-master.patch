@@ -1,6 +1,6 @@
-From d2aa33383423f31eeb2c49d42f7e87efbd05befe Mon Sep 17 00:00:00 2001
+From 4ac52c2abc6d7696b21ebcc5a31553131751c2ec Mon Sep 17 00:00:00 2001
 From: Jean-Christophe CHENAILLER <jc@vitalyn.com>
-Date: Tue, 10 Nov 2026 09:33:41 +0100
+Date: Mon, 23 Nov 2026 15:14:40 +0000
 Subject: [PATCH] Opcache: share identical opcode arrays between cached scripts
 
 Shared hosts commonly serve many copies of the same application (CMS
@@ -30,13 +30,19 @@ exists, the new op_array points to it instead of storing a copy.
   applies it, so the size is exact and each block is serialized once.
 - Nothing is freed until restart, so shared blocks need no refcount.
   The table is cleared on restart.
+- The engine uses opcodes as a function identity in a few places, so
+  trait methods, closures and op_arrays that create a PFA are never
+  shared. The PFA call-site cache now identifies the called function by
+  itself rather than by its opcodes, as OPcache's PFA cache key does.
+- Disabled under phpdbg, whose opline breakpoints are keyed by address.
 - Disabled with the JIT, which patches opline handlers, and with the
   file cache, which cannot serialize pointers into other scripts. Only
   available on 64-bit builds.
 
 opcache_get_status() exposes the counters in a new "dedup" key.
 ---
- UPGRADING                                     |   6 +
+ UPGRADING                                     |   8 +
+ Zend/zend_partial.c                           |  21 +-
  ext/opcache/ZendAccelerator.c                 |   2 +
  ext/opcache/ZendAccelerator.h                 |   3 +
  ext/opcache/config.m4                         |   1 +
@@ -44,6 +50,7 @@ opcache_get_status() exposes the counters in a new "dedup" key.
  ext/opcache/tests/dedup/dedup.inc             |  38 ++
  ext/opcache/tests/dedup/dedup_basic.phpt      |  60 ++
  ext/opcache/tests/dedup/dedup_classes.phpt    |  95 +++
+ ext/opcache/tests/dedup/dedup_closures.phpt   |  46 ++
  .../tests/dedup/dedup_cotenant_write.phpt     |  81 +++
  ext/opcache/tests/dedup/dedup_disabled.phpt   |  23 +
  ext/opcache/tests/dedup/dedup_file_cache.phpt |  21 +
@@ -53,21 +60,24 @@ opcache_get_status() exposes the counters in a new "dedup" key.
  ext/opcache/tests/dedup/dedup_jit.phpt        |  25 +
  ext/opcache/tests/dedup/dedup_literals.phpt   |  55 ++
  ext/opcache/tests/dedup/dedup_paths.phpt      |  88 +++
+ ext/opcache/tests/dedup/dedup_pfa.phpt        |  76 +++
  .../tests/dedup/dedup_protect_memory.phpt     |  46 ++
- .../tests/dedup/dedup_shared_values.phpt      |  72 +++
- ext/opcache/tests/dedup/dedup_variants.phpt   |  91 +++
+ .../tests/dedup/dedup_shared_values.phpt      |  72 ++
+ ext/opcache/tests/dedup/dedup_traits.phpt     |  39 ++
+ ext/opcache/tests/dedup/dedup_variants.phpt   | 102 +++
  ext/opcache/tests/dedup/dedup_vendored.phpt   |  77 +++
- ext/opcache/zend_accelerator_dedup.c          | 612 ++++++++++++++++++
+ ext/opcache/zend_accelerator_dedup.c          | 638 ++++++++++++++++++
  ext/opcache/zend_accelerator_dedup.h          |  83 +++
  ext/opcache/zend_accelerator_module.c         |   4 +
  ext/opcache/zend_persist.c                    |  25 +-
  ext/opcache/zend_persist_calc.c               |  14 +-
  php.ini-development                           |   7 +
  php.ini-production                            |   7 +
- 28 files changed, 1723 insertions(+), 4 deletions(-)
+ 32 files changed, 1938 insertions(+), 10 deletions(-)
  create mode 100644 ext/opcache/tests/dedup/dedup.inc
  create mode 100644 ext/opcache/tests/dedup/dedup_basic.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_classes.phpt
+ create mode 100644 ext/opcache/tests/dedup/dedup_closures.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_cotenant_write.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_disabled.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_file_cache.phpt
@@ -77,30 +87,80 @@ opcache_get_status() exposes the counters in a new "dedup" key.
  create mode 100644 ext/opcache/tests/dedup/dedup_jit.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_literals.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_paths.phpt
+ create mode 100644 ext/opcache/tests/dedup/dedup_pfa.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_protect_memory.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_shared_values.phpt
+ create mode 100644 ext/opcache/tests/dedup/dedup_traits.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_variants.phpt
  create mode 100644 ext/opcache/tests/dedup/dedup_vendored.phpt
  create mode 100644 ext/opcache/zend_accelerator_dedup.c
  create mode 100644 ext/opcache/zend_accelerator_dedup.h
 
 diff --git a/UPGRADING b/UPGRADING
-index a4df2335..fd2d19b1 100644
+index a4df2335..19f2c039 100644
 --- a/UPGRADING
 +++ b/UPGRADING
-@@ -171,6 +171,12 @@ PHP 8.7 UPGRADE NOTES
-     accepts values up to 1048793 (previously 1000000), and logs a warning for
-     values other than 223, 463, 983, 1979, 3907, 7963, 16229, 32531, 65407,
-     130987, 262237, 524521 and 1048793.
+@@ -166,6 +166,14 @@ PHP 8.7 UPGRADE NOTES
+ 11. Changes to INI File Handling
+ ========================================
+ 
++- Opcache:
 +  . Added opcache.enable_dedup (default 0, INI_SYSTEM). When enabled, the
 +    opcodes and literals of identical functions are stored once in shared
 +    memory, regardless of the file they belong to. This reduces memory
 +    usage when many copies of the same code are served by one SAPI
 +    instance (e.g. shared hosting). opcache_get_status() reports it in
 +    the new "dedup" key. Not available with the JIT or the file cache.
++
+ - Opcache:
+   . opcache.max_accelerated_files now defaults to 16229 (previously 10000),
+     accepts values up to 1048793 (previously 1000000), and logs a warning for
+diff --git a/Zend/zend_partial.c b/Zend/zend_partial.c
+index 90830d1d..ad9f9f77 100644
+--- a/Zend/zend_partial.c
++++ b/Zend/zend_partial.c
+@@ -1035,6 +1035,19 @@ static zend_op_array *zp_compile(zval *this_ptr, zend_function *function,
+ 	goto clean;
+ }
  
- ========================================
- 12. Windows Support
++/* Identifies the called function in the call-site cache. A closure's
++ * zend_function lives in the Closure object, which may be freed: use its
++ * opcodes, which zend_accel_compile_pfa() keeps alive. Other functions are
++ * identified by themselves, as distinct functions may share their opcodes
++ * (opcache.enable_dedup). */
++static zend_always_inline const void *zp_cache_key(const zend_function *function)
++{
++	if (function->type == ZEND_USER_FUNCTION && (function->common.fn_flags & ZEND_ACC_CLOSURE)) {
++		return function->op_array.opcodes;
++	}
++	return function;
++}
++
+ /* Get the op_array of a PFA from caches or compile it */
+ static const zend_op_array *zp_get_op_array(zval *this_ptr, zend_function *function,
+ 		uint32_t argc, zval *argv, zend_array *extra_named_params,
+@@ -1043,9 +1056,7 @@ static const zend_op_array *zp_get_op_array(zval *this_ptr, zend_function *funct
+ 		const uint32_t *declaring_lineno_ptr, void **cache_slot,
+ 		zend_string *pfa_name, uint32_t flags, uint32_t const_args) {
+ 
+-	if (EXPECTED(function->type == ZEND_INTERNAL_FUNCTION
+-					? cache_slot[0] == function
+-					: cache_slot[0] == function->op_array.opcodes)) {
++	if (EXPECTED(cache_slot[0] == zp_cache_key(function))) {
+ 		ZEND_ASSERT(!(function->common.fn_flags & ZEND_ACC_NEVER_CACHE));
+ 		return cache_slot[1];
+ 	}
+@@ -1060,9 +1071,7 @@ static const zend_op_array *zp_get_op_array(zval *this_ptr, zend_function *funct
+ 	}
+ 
+ 	if (EXPECTED(op_array) && !(function->common.fn_flags & ZEND_ACC_NEVER_CACHE)) {
+-		cache_slot[0] = function->type == ZEND_INTERNAL_FUNCTION
+-			? (void*)function
+-			: (void*)function->op_array.opcodes;
++		cache_slot[0] = (void *) zp_cache_key(function);
+ 		cache_slot[1] = (zend_op_array*)op_array;
+ 	}
+ 
 diff --git a/ext/opcache/ZendAccelerator.c b/ext/opcache/ZendAccelerator.c
 index 7ea59be4..9dbe4c05 100644
 --- a/ext/opcache/ZendAccelerator.c
@@ -384,6 +444,58 @@ index 00000000..01a82199
 +int(2)
 +int(1)
 +bool(true)
+diff --git a/ext/opcache/tests/dedup/dedup_closures.phpt b/ext/opcache/tests/dedup/dedup_closures.phpt
+new file mode 100644
+index 00000000..fd788dc0
+--- /dev/null
++++ b/ext/opcache/tests/dedup/dedup_closures.phpt
+@@ -0,0 +1,46 @@
++--TEST--
++opcache.enable_dedup: identical closures of two files remain distinct
++--EXTENSIONS--
++opcache
++--SKIPIF--
++<?php
++if (PHP_VERSION_ID < 80600) {
++    die('skip ReflectionMethod::invoke() checks the closure since PHP 8.6');
++}
++?>
++--INI--
++opcache.enable=1
++opcache.enable_cli=1
++opcache.enable_dedup=1
++opcache.file_update_protection=0
++opcache.jit_buffer_size=0
++--FILE--
++<?php
++require __DIR__ . '/dedup.inc';
++
++$paths = dedup_make_sites('dedup_closures', <<<'PHP'
++<?php
++return function () { return 1; };
++PHP);
++
++$a = include $paths['a'];
++$b = include $paths['b'];
++
++/* ReflectionMethod::invoke() on __invoke tells closures apart by their
++ * opcodes: sharing them would accept another closure */
++$invoke = new ReflectionMethod($a, '__invoke');
++var_dump($invoke->invoke($a));
++try {
++    $invoke->invoke($b);
++} catch (ReflectionException $e) {
++    echo $e->getMessage(), "\n";
++}
++?>
++--CLEAN--
++<?php
++require __DIR__ . '/dedup.inc';
++dedup_remove_sites('dedup_closures');
++?>
++--EXPECT--
++int(1)
++Given Closure is not the same as the reflected Closure
 diff --git a/ext/opcache/tests/dedup/dedup_cotenant_write.phpt b/ext/opcache/tests/dedup/dedup_cotenant_write.phpt
 new file mode 100644
 index 00000000..ecf711e0
@@ -768,7 +880,7 @@ index 00000000..084a73f4
 +bool(false)
 diff --git a/ext/opcache/tests/dedup/dedup_literals.phpt b/ext/opcache/tests/dedup/dedup_literals.phpt
 new file mode 100644
-index 00000000..684d9a13
+index 00000000..f928e953
 --- /dev/null
 +++ b/ext/opcache/tests/dedup/dedup_literals.phpt
 @@ -0,0 +1,55 @@
@@ -789,9 +901,9 @@ index 00000000..684d9a13
 +$template = <<<'PHP'
 +<?php
 +$file = __FILE__; /* keeps the main script out of the comparison */
-+return static function () {
++return new class { public function __invoke() {
 +    return [STR, INT, FLOAT, ARR];
-+};
++} };
 +PHP;
 +$variants = [
 +    'a' => ['"abc"', '1', '0.0', "['x' => 1, 'y' => [2]]"],
@@ -829,7 +941,7 @@ index 00000000..684d9a13
 +g: ["abc",1,0.0,{"x":1,"y":[2]}] shared
 diff --git a/ext/opcache/tests/dedup/dedup_paths.phpt b/ext/opcache/tests/dedup/dedup_paths.phpt
 new file mode 100644
-index 00000000..b75c92b9
+index 00000000..880711f0
 --- /dev/null
 +++ b/ext/opcache/tests/dedup/dedup_paths.phpt
 @@ -0,0 +1,88 @@
@@ -852,7 +964,7 @@ index 00000000..b75c92b9
 +return [
 +    'file' => __FILE__,
 +    'dir' => __DIR__,
-+    'classify' => static function (int|string $value): string {
++    'classify' => new class { public function __invoke(int|string $value): string {
 +        $kind = match (true) {
 +            is_int($value) && $value < 0 => 'negative',
 +            is_int($value) => 'positive',
@@ -864,13 +976,13 @@ index 00000000..b75c92b9
 +            case 'gamma': return "$kind:third";
 +        }
 +        return "$kind:other";
-+    },
-+    'thrower' => static function (): void {
++    } },
++    'thrower' => new class { public function __invoke(): void {
 +        throw new RuntimeException('boom');
-+    },
-+    'where' => static function (): string {
++    } },
++    'where' => new class { public function __invoke(): string {
 +        return __FILE__;
-+    },
++    } },
 +];
 +PHP);
 +
@@ -891,7 +1003,7 @@ index 00000000..b75c92b9
 +        var_dump($e->getFile() === $paths[$site], $e->getLine());
 +        var_dump($e->getTrace()[0]['file'] === __FILE__);
 +    }
-+    var_dump((new ReflectionFunction($lib['thrower']))->getFileName() === $paths[$site]);
++    var_dump((new ReflectionMethod($lib['thrower'], '__invoke'))->getFileName() === $paths[$site]);
 +}
 +
 +/* "classify" and "thrower" are shared, "where" and the main script are not */
@@ -921,6 +1033,88 @@ index 00000000..b75c92b9
 +bool(true)
 +bool(true)
 +bool(true)
+diff --git a/ext/opcache/tests/dedup/dedup_pfa.phpt b/ext/opcache/tests/dedup/dedup_pfa.phpt
+new file mode 100644
+index 00000000..387cd8fa
+--- /dev/null
++++ b/ext/opcache/tests/dedup/dedup_pfa.phpt
+@@ -0,0 +1,76 @@
++--TEST--
++opcache.enable_dedup: partial function application with shared opcodes
++--EXTENSIONS--
++opcache
++--SKIPIF--
++<?php
++if (PHP_VERSION_ID < 80600) {
++    die('skip partial function application requires PHP 8.6');
++}
++?>
++--INI--
++opcache.enable=1
++opcache.enable_cli=1
++opcache.enable_dedup=1
++opcache.file_update_protection=0
++opcache.jit_buffer_size=0
++--FILE--
++<?php
++require __DIR__ . '/dedup.inc';
++
++/* Two functions sharing their opcodes, in files with the same line layout */
++$a = dedup_make_sites('dedup_pfa', <<<'PHP'
++<?php
++function dedup_pfa_caller_a($x, $y) { return (new Exception)->getTrace()[0]['function']; }
++PHP, ['a'])['a'];
++$b = dedup_make_sites('dedup_pfa', <<<'PHP'
++<?php
++function dedup_pfa_caller_b($x, $y) { return (new Exception)->getTrace()[0]['function']; }
++PHP, ['b'])['b'];
++include $a;
++include $b;
++
++/* The call-site cache must tell the called functions apart, not their
++ * opcodes: each PFA must call its own function */
++function t(string $f) {
++    $p = $f(?, 1);
++    return $p(0);
++}
++$f = ['dedup_pfa_caller_a', 'dedup_pfa_caller_b'];
++foreach ([0, 1, 0, 1] as $i) {
++    echo t($f[$i]), "\n";
++}
++
++/* An op_array that creates a PFA is not shared: the PFA cache is keyed by
++ * the address of the call site */
++$paths = dedup_make_sites('dedup_pfa_site', <<<'PHP'
++<?php
++if (!function_exists('dedup_pfa_pad')) {
++    function dedup_pfa_pad() { return str_pad(?, 5, '*'); }
++    function dedup_pfa_plain($s) { return str_pad($s, 5, '*'); }
++}
++PHP);
++var_dump(opcache_compile_file($paths['a']));
++$before = dedup_stats();
++var_dump(opcache_compile_file($paths['b']));
++/* the main script and dedup_pfa_plain() */
++var_dump(dedup_stats()['hits'] - $before['hits']);
++include $paths['b'];
++var_dump(dedup_pfa_pad()('x'), dedup_pfa_plain('x'));
++?>
++--CLEAN--
++<?php
++require __DIR__ . '/dedup.inc';
++dedup_remove_sites('dedup_pfa');
++dedup_remove_sites('dedup_pfa_site');
++?>
++--EXPECT--
++dedup_pfa_caller_a
++dedup_pfa_caller_b
++dedup_pfa_caller_a
++dedup_pfa_caller_b
++bool(true)
++bool(true)
++int(2)
++string(5) "x****"
++string(5) "x****"
 diff --git a/ext/opcache/tests/dedup/dedup_protect_memory.phpt b/ext/opcache/tests/dedup/dedup_protect_memory.phpt
 new file mode 100644
 index 00000000..7d318ee1
@@ -1051,12 +1245,57 @@ index 00000000..d2dd421a
 +bool(true)
 +bool(true)
 +[{"colors":{"red":1,"green":2},"sizes":["s","m","l"]},{"red":1,"green":2},["s","m","l"],{"map":{"colors":{"red":1,"green":2},"sizes":["s","m","l"]},"colors":{"red":1,"green":2}}]
+diff --git a/ext/opcache/tests/dedup/dedup_traits.phpt b/ext/opcache/tests/dedup/dedup_traits.phpt
+new file mode 100644
+index 00000000..dae0c4c4
+--- /dev/null
++++ b/ext/opcache/tests/dedup/dedup_traits.phpt
+@@ -0,0 +1,39 @@
++--TEST--
++opcache.enable_dedup: two traits declaring an identical method still collide
++--EXTENSIONS--
++opcache
++--INI--
++opcache.enable=1
++opcache.enable_cli=1
++opcache.enable_dedup=1
++opcache.file_update_protection=0
++opcache.jit_buffer_size=0
++--FILE--
++<?php
++require __DIR__ . '/dedup.inc';
++
++/* Same line layout in both files: only the trait name differs */
++$a = dedup_make_sites('dedup_traits', <<<'PHP'
++<?php
++trait DedupTraitA { public function f() { return 1; } }
++PHP, ['a'])['a'];
++$b = dedup_make_sites('dedup_traits', <<<'PHP'
++<?php
++trait DedupTraitB { public function f() { return 1; } }
++PHP, ['b'])['b'];
++
++include $a;
++include $b;
++
++/* zend_add_trait_method() takes two trait methods with the same opcodes for
++ * the same method: sharing them would hide the collision */
++class DedupTraitC { use DedupTraitA, DedupTraitB; }
++echo "not reached\n";
++?>
++--CLEAN--
++<?php
++require __DIR__ . '/dedup.inc';
++dedup_remove_sites('dedup_traits');
++?>
++--EXPECTF--
++Fatal error: Trait method DedupTraitB::f has not been applied as DedupTraitC::f, because of collision with DedupTraitA::f in %s on line %d
 diff --git a/ext/opcache/tests/dedup/dedup_variants.phpt b/ext/opcache/tests/dedup/dedup_variants.phpt
 new file mode 100644
-index 00000000..1b30c50f
+index 00000000..1e307be9
 --- /dev/null
 +++ b/ext/opcache/tests/dedup/dedup_variants.phpt
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,102 @@
 +--TEST--
 +opcache.enable_dedup: two docroots with the same layout, where some functions differ
 +--EXTENSIONS--
@@ -1100,10 +1339,21 @@ index 00000000..1b30c50f
 +    'line'       => ['fn () => __LINE__', "\n" . 'fn () => __LINE__', []],
 +];
 +
++/* Closures are never shared (the engine tells them apart by their opcodes):
++ * each variant becomes the __invoke() method of an anonymous class */
++function dedup_method(string $closure): string
++{
++    if (preg_match('/^(\n?)fn \((.*?)\) => (.*)$/s', $closure, $m)) {
++        return "{$m[1]}new class { public function __invoke({$m[2]}) { return {$m[3]}; } }";
++    }
++    preg_match('/^function \((.*?)\)(: \w+)? \{(.*)\}$/s', $closure, $m);
++    return "new class { public function __invoke({$m[1]}){$m[2]} {{$m[3]}} }";
++}
++
 +$sources = ['a' => "<?php\nreturn [\n", 'b' => "<?php\nreturn [\n"];
 +foreach ($variants as $name => [$a, $b]) {
-+    $sources['a'] .= "'$name' => $a,\n";
-+    $sources['b'] .= "'$name' => $b,\n";
++    $sources['a'] .= "'$name' => " . dedup_method($a) . ",\n";
++    $sources['b'] .= "'$name' => " . dedup_method($b) . ",\n";
 +}
 +$paths = [];
 +foreach ($sources as $root => $code) {
@@ -1233,10 +1483,10 @@ index 00000000..b1f00f6e
 +string(14) "Other\Lib\Base"
 diff --git a/ext/opcache/zend_accelerator_dedup.c b/ext/opcache/zend_accelerator_dedup.c
 new file mode 100644
-index 00000000..262d892e
+index 00000000..01756e5d
 --- /dev/null
 +++ b/ext/opcache/zend_accelerator_dedup.c
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,638 @@
 +/*
 +   +----------------------------------------------------------------------+
 +   | Zend OPcache                                                         |
@@ -1307,6 +1557,7 @@ index 00000000..262d892e
 +#include "zend_shared_alloc.h"
 +#include "zend_smart_str.h"
 +#include "zend_vm.h"
++#include "SAPI.h"
 +
 +#ifdef HAVE_JIT
 +# include "jit/zend_jit.h"
@@ -1488,6 +1739,14 @@ index 00000000..262d892e
 +		uint32_t flags = zend_get_opcode_flags(opline->opcode);
 +		zend_accel_dedup_op op;
 +
++#ifdef ZEND_CALLABLE_CONVERT_PARTIAL
++		if (opline->opcode == ZEND_CALLABLE_CONVERT_PARTIAL) {
++			/* The PFA cache is keyed by the address of this opline: a
++			 * shared block would make tenants share their PFAs. */
++			return false;
++		}
++#endif
++
 +		memset(&op, 0, sizeof(op));
 +		op.handler = opline->handler;
 +		op.op1 = zend_accel_dedup_operand(opline, opline->op1, opline->op1_type, ZEND_VM_OP1_FLAGS(flags), literals);
@@ -1560,9 +1819,21 @@ index 00000000..262d892e
 +	return NULL;
 +}
 +
++/* The engine uses op_array->opcodes as the identity of a function in a few
++ * places, which must keep seeing distinct pointers for distinct functions:
++ * - zend_add_trait_method() takes two trait methods with the same opcodes for
++ *   the same method, which would hide the collision between two traits that
++ *   declare an identical method;
++ * - closures: ReflectionMethod::invoke() on Closure::__invoke and the PFA
++ *   cache key of a closure compare their opcodes.
++ * Neither is shared. Op_arrays that create a PFA are left out by
++ * zend_accel_dedup_normalize(). */
 +static zend_always_inline bool zend_accel_dedup_eligible(const zend_op_array *op_array)
 +{
-+	return op_array->last > 0 && !zend_accel_in_shm(op_array->opcodes);
++	return op_array->last > 0
++		&& !(op_array->fn_flags & ZEND_ACC_CLOSURE)
++		&& !(op_array->scope && (op_array->scope->ce_flags & ZEND_ACC_TRAIT))
++		&& !zend_accel_in_shm(op_array->opcodes);
 +}
 +
 +static zend_always_inline size_t zend_accel_dedup_block_size(const zend_op_array *op_array)
@@ -1602,6 +1873,11 @@ index 00000000..262d892e
 +	zend_accel_dedup_table *table;
 +	zend_ulong num_slots;
 +
++	if (strcmp(sapi_module.name, "phpdbg") == 0) {
++		/* Opline breakpoints are keyed by opline address */
++		zend_accel_error(ACCEL_LOG_WARNING, "opcache.enable_dedup is ignored under phpdbg");
++		return;
++	}
 +	if (ZCG(accel_directives).file_cache) {
 +		/* The file cache serializes scripts relative to their own memory
 +		 * block and cannot represent pointers into other scripts. */
@@ -2114,6 +2390,3 @@ index b4332904..a1997e88 100644
  ; The OPcache shared memory storage size.
  ;opcache.memory_consumption=128
  
--- 
-2.54.0 (Apple Git-157)
-

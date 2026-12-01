@@ -1,0 +1,24 @@
+# Places of php-src that compare opcodes pointers, reviewed for dedup (one
+# line per place, as printed by scripts/check-identity.sh). A place missing
+# here fails `make patches`: review it, handle it, then add it with its reason.
+
+# Position inside the running op_array, not an identity
+Zend/zend_execute.c: if (execute_data->opline != op_array->opcodes) {
+Zend/zend_generators.c: if (execute_data->opline != op_array->opcodes) {
+
+# Trait methods: never shared (zend_accel_dedup_eligible)
+Zend/zend_inheritance.c: if (existing_fn->op_array.opcodes == fn->op_array.opcodes &&
+
+# Fake closures only, after comparing scope and name: same function
+Zend/zend_closures.c: return fn_a->op_array.opcodes == fn_b->op_array.opcodes;
+
+# Closures: never shared (zend_accel_dedup_eligible)
+ext/reflection/php_reflection.c: same_closure = orig_func->op_array.opcodes == given_func->op_array.opcodes;
+
+# PFA call-site cache: rewritten by scripts/hooks.pl (zp_cache_key)
+Zend/zend_partial.c: : (void*)function->op_array.opcodes;
+Zend/zend_partial.c: : cache_slot[0] == function->op_array.opcodes)) {
+
+# phpdbg: dedup is disabled under phpdbg (zend_accel_dedup_init_shm)
+sapi/phpdbg/phpdbg_bp.c: if (execute_data->opline == op_array->opcodes + op_array->num_args + !!(op_array->fn_flags & ZEND_ACC_VARIADIC)) {
+sapi/phpdbg/phpdbg_bp.c: return param->type == STR_PARAM || execute_data->opline - ops->opcodes == param->num;

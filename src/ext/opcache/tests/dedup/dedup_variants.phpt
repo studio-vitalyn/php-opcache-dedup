@@ -41,10 +41,21 @@ $variants = [
     'line'       => ['fn () => __LINE__', "\n" . 'fn () => __LINE__', []],
 ];
 
+/* Closures are never shared (the engine tells them apart by their opcodes):
+ * each variant becomes the __invoke() method of an anonymous class */
+function dedup_method(string $closure): string
+{
+    if (preg_match('/^(\n?)fn \((.*?)\) => (.*)$/s', $closure, $m)) {
+        return "{$m[1]}new class { public function __invoke({$m[2]}) { return {$m[3]}; } }";
+    }
+    preg_match('/^function \((.*?)\)(: \w+)? \{(.*)\}$/s', $closure, $m);
+    return "new class { public function __invoke({$m[1]}){$m[2]} {{$m[3]}} }";
+}
+
 $sources = ['a' => "<?php\nreturn [\n", 'b' => "<?php\nreturn [\n"];
 foreach ($variants as $name => [$a, $b]) {
-    $sources['a'] .= "'$name' => $a,\n";
-    $sources['b'] .= "'$name' => $b,\n";
+    $sources['a'] .= "'$name' => " . dedup_method($a) . ",\n";
+    $sources['b'] .= "'$name' => " . dedup_method($b) . ",\n";
 }
 $paths = [];
 foreach ($sources as $root => $code) {

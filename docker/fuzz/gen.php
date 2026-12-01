@@ -86,12 +86,13 @@ for ($f = 0; $f < $nf; $f++) {
     $np = mt_rand(0, 3);
     $params = array_slice(['$p0', '$p1', '$p2'], 0, $np);
     $sig = implode(', ', array_map(fn ($p) => "$p = 0", $params));
-    $closure = "(function ($sig) {\n    " . body($params, $variant) . "\n    })";
+    $method = "(new class { public function f($sig) {\n    " . body($params, $variant) . "\n    } })";
     $args = implode(', ', array_map(fn () => r(['1', '-2', "'x'", '[1,2]', 'true', '0']), $params));
-    /* closures, not named functions: two identical files share their
-     * op_arrays without a redeclare conflict. Every call is captured so a
-     * thrown Error becomes a comparable value. */
-    $items[] = "  'c$f' => (function() { try { return json_encode($closure($args)); } catch (\\Throwable \$e) { return get_class(\$e) . ':' . \$e->getMessage(); } })(),";
+    /* anonymous class methods, not named functions: two identical files
+     * share their op_arrays without a redeclare conflict. Not closures:
+     * OPcache never shares those (function identity). Every call is
+     * captured so a thrown Error becomes a comparable value. */
+    $items[] = "  'c$f' => (function() { try { return json_encode({$method}->f($args)); } catch (\\Throwable \$e) { return get_class(\$e) . ':' . \$e->getMessage(); } })(),";
 }
 
 $out = "<?php\n\$seed_marker = __FILE__;\nreturn [\n" . implode("\n", $items) . "\n];\n";

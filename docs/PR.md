@@ -131,8 +131,41 @@ literals. It is made of 7,505 file bodies and 367 functions. 92.3% is shared.
   infer that another tenant runs the same code by watching `saved_memory` or
   free memory. `opcache.restrict_api` closes this.
 
+### Function identity
+
+The engine uses `op_array->opcodes` as the identity of a function in a few
+places. Sharing must not make two distinct functions look like one there.
+Rather than changing each place, the patch keeps the invariant on its side,
+so only one engine line changes:
+
+- **Trait methods are never shared.** `zend_add_trait_method()` takes two
+  trait methods with the same opcodes for the same method; sharing would hide
+  the collision between two traits that declare an identical method.
+- **Closures are never shared.** `ReflectionMethod::invoke()` on
+  `Closure::__invoke` (8.6+) and the PFA cache key of a closure compare
+  opcodes. Fake closures are compared by scope and name first, so they are
+  unaffected.
+- **Op_arrays that create a PFA are not shared.** The PFA cache is keyed by
+  the address of the call site's opline.
+- **PFA call-site cache (8.6+).** It recognized the called function by its
+  opcodes; it now uses the function itself, except for closures, as the PFA
+  cache key in OPcache already does. This is the only engine change.
+- **phpdbg.** Opline breakpoints are keyed by opline address: dedup is
+  disabled under phpdbg.
+
+Measured on five WordPress sites (43,548 files), leaving trait methods and
+closures out costs 2.5% of the savings (256.9 MB instead of 263.6 MB).
+
+`scripts/check-identity.sh` in the patch repository lists every comparison
+of opcodes pointers in a php-src tree and fails on any place that has not
+been reviewed (`scripts/identity-allowlist.txt`). It runs on every patch
+regeneration, so a new use in a php-src update is caught before release.
+For php-src itself, the rule fits in one comment on `zend_op_array.opcodes`:
+it may be shared between distinct functions and is not an identity.
+
 ### Disabled when
 
+- **Running under phpdbg.** Opline breakpoints are keyed by address.
 - **The JIT is enabled.** The JIT patches the opline handlers of the
   op_arrays it compiles.
 - **`opcache.file_cache` is set.** The file cache serializes pointers
@@ -151,9 +184,11 @@ directive off, no memory is allocated and no code path changes.
   - `ZendAccelerator.c`: table allocation next to `ZCSG(hash)`, reset on
     restart;
   - `zend_accelerator_module.c`: INI entry, `opcache_get_configuration()`,
-    and the new `"dedup"` key of `opcache_get_status()`.
+    and the new `"dedup"` key of `opcache_get_status()`;
+  - `Zend/zend_partial.c` (8.6+): the PFA call-site cache identifies the
+    called function by itself rather than by its opcodes.
 - `php.ini-development`, `php.ini-production`, `UPGRADING`.
-- 15 tests in `ext/opcache/tests/dedup/`: two docroots with 20 one-detail variants, key collisions that must not be shared, hostile code (deep literals, huge functions, full table), and a co-tenant that cannot mutate a shared block.
+- 18 tests in `ext/opcache/tests/dedup/`: function identity (traits, closures, PFA), two docroots with 20 one-detail variants, key collisions that must not be shared, hostile code (deep literals, huge functions, full table), and a co-tenant that cannot mutate a shared block.
 
 ## Results
 

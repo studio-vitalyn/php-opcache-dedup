@@ -27,6 +27,11 @@ exists, the new op_array points to it instead of storing a copy.
   applies it, so the size is exact and each block is serialized once.
 - Nothing is freed until restart, so shared blocks need no refcount.
   The table is cleared on restart.
+- The engine uses opcodes as a function identity in a few places, so
+  trait methods, closures and op_arrays that create a PFA are never
+  shared. The PFA call-site cache now identifies the called function by
+  itself rather than by its opcodes, as OPcache's PFA cache key does.
+- Disabled under phpdbg, whose opline breakpoints are keyed by address.
 - Disabled with the JIT, which patches opline handlers, and with the
   file cache, which cannot serialize pointers into other scripts. Only
   available on 64-bit builds.
